@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hyperbolic — {7,3}</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05070c; }
+  canvas { display: block; }
+  #hud, #help {
+    position: absolute; color: #8fa3bf; font: 12px/1.5 monospace;
+    text-shadow: 0 1px 2px #000; pointer-events: none; white-space: pre;
+  }
+  #hud { top: 10px; left: 12px; }
+  #help { bottom: 10px; left: 12px; color: #55637a; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud"></div>
+<div id="help">WASD / arrows move &#183; Q/E turn &#183; Space drop crumb &#183; R reset</div>
+<script>
+'use strict';
+
+// ---------- SU(1,1) isometries of the Poincare disk ----------
+// M = [[a, b], [conj(b), conj(a)]], |a|^2 - |b|^2 = 1, acting z -> (az+b)/(conj(b)z+conj(a)).
+// Only (a, b) stored: {ar, ai, br, bi}. The form is closed under multiplication,
+// so the ONLY numerical drift is the determinant -> fixed by normalize().
+
+const I = () => ({ ar: 1, ai: 0, br: 0, bi: 0 });
+
+function mul(M, N) {
+  return {
+    ar: M.ar * N.ar - M.ai * N.ai + M.br * N.br + M.bi * N.bi,
+    ai: M.ar * N.ai + M.ai * N.ar + M.bi * N.br - M.br * N.bi,
+    br: M.ar * N.br - M.ai * N.bi + M.br * N.ar + M.bi * N.ai,
+    bi: M.ar * N.bi + M.ai * N.br + M.bi * N.ar - M.br * N.ai,
+  };
+}
+
+function inv(M) { return { ar: M.ar, ai: -M.ai, br: -M.br, bi: -M.bi }; }
+
+function normalize(M) {
+  const det = M.ar * M.ar + M.ai * M.ai - M.br * M.br - M.bi * M.bi;
+  const s = 1 / Math.sqrt(det);
+  return { ar: M.ar * s, ai: M.ai * s, br: M.br * s, bi: M.bi * s };
+}
+
+function applyM(M, x, y) {
+  const nr = M.ar * x - M.ai * y + M.br, ni = M.ar * y + M.ai * x + M.bi;
+  const dr = M.br * x + M.bi * y + M.ar, di = M.br * y - M.bi * x - M.ai;
+  const dd = dr * dr + di * di;
+  return { x: (nr * dr + ni * di) / dd, y: (ni * dr - nr * di) / dd };
+}
+
+function origin(M) { // M(0) = b / conj(a)
+  const dd = M.ar * M.ar + M.ai * M.ai;
+  return { x: (M.br * M.ar - M.bi * M.ai) / dd, y: (M.br * M.ai + M.bi * M.ar) / dd };
+}
+
+function translation(px, py) { // moves 0 -> p
+  const s = 1 / Math.sqrt(1 - px * px - py * py);
+  return { ar: s, ai: 0, br: px * s, bi: py * s };
+}
+
+function rotation(phi) { // z -> e^{i phi} z
+  return { ar: Math.cos(phi / 2), ai: Math.sin(phi / 2), br: 0, bi: 0 };
+}
+
+// hyperbolic distance of M(0) from origin; |a| = cosh(d/2), |b| = sinh(d/2)
+function distFromOrigin(M) { return 2 * Math.asinh(Math.hypot(M.br, M.bi)); }
+
+// ---------- {7,3} tiling constants ----------
+const P = 7, Q = 3;
+const TAU = Math.PI * 2;
+// right triangle (face center, edge midpoint, vertex): angles pi/P, pi/2, pi/Q
+const Rc = Math.acosh(1 / (Math.tan(Math.PI / P) * Math.tan(Math.PI / Q))); // circumradius
+const AP = Math.atanh(Math.tanh(Rc) * Math.cos(Math.PI / P));               // apothem
+const D0 = 2 * AP;                                                          // center-to-center
+const RV = Math.tanh(Rc / 2);   // vertex, euclidean radius in the disk
+const RA = Math.tanh(AP / 2);   // edge midpoint, euclidean radius
+
+const VERT = [];                // tile vertices in its own frame
+for (let k = 0; k < P; k++) {
+  const t = (k + 0.5) * TAU / P;
+  VERT.push({ x: RV * Math.cos(t), y: RV * Math.sin(t) });
+}
+
+// neighbor generators: pi-rotation about each edge midpoint (proper isometry,
+// avoids the orientation flag reflections would need)
+const E = [], EI = [], NC = [];
+{
+  const RPI = rotation(Math.PI);
+  for (let k = 0; k < P; k++) {
+    const t = k * TAU / P;
+    const T = translation(RA * Math.cos(t), RA * Math.sin(t));
+    const Ek = normalize(mul(mul(T, RPI), inv(T)));
+    E.push(Ek); EI.push(inv(Ek)); NC.push(origin(Ek));
+  }
+}
+
+// ---------- geometric dedup buckets ----------
+// distinct tile centers are >= ~1.2e-4 apart (euclidean) out to BFS depth 9,
+// same-tile-via-two-paths agree to ~1e-12 -> tolerance 3e-5 cannot misfire
+const BH = 1e-4, BTOL2 = 3e-5 * 3e-5;
+
+function bucketAdd(map, x, y, val) {
+  const bx = Math.round(x / BH), by = Math.round(y / BH);
+  const key = bx + ',' + by;
+  let arr = map.get(key);
+  if (!arr) { arr = []; map.set(key, arr); }
+  arr.push({ x, y, val });
+}
+
+function bucketFind(map, x, y) {
+  const bx = Math.round(x / BH), by = Math.round(y / BH);
+  for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+    const arr = map.get((bx + i) + ',' + (by + j));
+    if (!arr) continue;
+    for (const e of arr) {
+      const dx = e.x - x, dy = e.y - y;
+      if (dx * dx + dy * dy < BTOL2) return e;
+    }
+  }
+  return null;
+}
+
+// ---------- tiling BFS (runs on init and on rebase only, not per frame) ----------
+const MAXDEPTH = 8;
+const EXPAND_S = 0.0015; // stop expanding when (1-|z|^2) drops below (sub-pixel)
+let tiles = [];          // {g, zx, zy, color}  g: tile-frame -> local-frame
+let rings = [];          // tiles per BFS depth (self-check)
+let colorCounter = 0;
+
+function rebuildTiles(remap) { // remap: old-local -> new-local, or null on first build
+  const prevColors = new Map();
+  if (remap) for (const t of tiles) {
+    const q = applyM(remap, t.zx, t.zy);
+    if (q.x * q.x + q.y * q.y < 0.9999) bucketAdd(prevColors, q.x, q.y, t.color);
+  }
+  tiles = []; rings = [];
+  const seen = new Map();
+  const queue = [{ g: I(), depth: 0 }];
+  bucketAdd(seen, 0, 0, true);
+  for (let qi = 0; qi < queue.length; qi++) {
+    const { g, depth } = queue[qi];
+    const z = origin(g);
+    const s = 1 - z.x * z.x - z.y * z.y;
+    const prev = bucketFind(prevColors, z.x, z.y);
+    const color = prev ? prev.val : colorCounter++;
+    tiles.push({ g, zx: z.x, zy: z.y, color });
+    rings[depth] = (rings[depth] || 0) + 1;
+    if (depth >= MAXDEPTH || s < EXPAND_S) continue;
+    for (let k = 0; k < P; k++) {
+      const h = normalize(mul(g, E[k]));
+      const w = origin(h);
+      if (!bucketFind(seen, w.x, w.y)) {
+        bucketAdd(seen, w.x, w.y, true);
+        queue.push({ g: h, depth: depth + 1 });
+      }
+    }
+  }
+}
+
+// ---------- state ----------
+let V = I();          // local(current tile) frame -> camera frame
+let C0 = I();         // start marker frame -> local frame
+let crumbs = [];      // {M} crumb frame -> local frame
+let trail = [];       // {x, y} points in local frame
+let trailAcc = 0;
+const MOVE = 1.6, ROT = 1.9;
+
+function proxy2(zx, zy, wx, wy) { // monotonic proxy for hyperbolic distance
+  const dx = zx - wx, dy = zy - wy;
+  return (dx * dx + dy * dy) / ((1 - zx * zx - zy * zy) * (1 - wx * wx - wy * wy));
+}
+
+function rebase() {
+  for (let guard = 0; guard < 4; guard++) {
+    const cam = origin(inv(V)); // camera position in local frame
+    let best = proxy2(cam.x, cam.y, 0, 0), bk = -1;
+    for (let k = 0; k < P; k++) {
+      const d = proxy2(cam.x, cam.y, NC[k].x, NC[k].y);
+      if (d < best * 0.999) { best = d; bk = k; }
+    }
+    if (bk < 0) return;
+    V = normalize(mul(V, E[bk]));
+    // NO normalize on far-away matrices: their det=1 is a difference of ~e^d
+    // sized terms — cancellation makes it garbage (even negative -> NaN) past
+    // d~36. Unnormalized det drifts only ~1e-16 per mul, which is harmless.
+    C0 = mul(EI[bk], C0);
+    for (const c of crumbs) c.M = mul(EI[bk], c.M);
+    for (const p of trail) { const q = applyM(EI[bk], p.x, p.y); p.x = q.x; p.y = q.y; }
+    rebuildTiles(EI[bk]);
+  }
+}
+
+// ---------- input ----------
+const keys = {};
+addEventListener('keydown', (e) => {
+  const k = e.key.toLowerCase();
+  if (k === ' ' || k.startsWith('arrow')) e.preventDefault();
+  if (k === ' ' && !e.repeat) crumbs.push({ M: normalize(inv(V)) }); // crumb frame = camera frame, now
+  if (k === 'r' && !e.repeat) reset();
+  keys[k] = true;
+});
+addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+
+function reset() {
+  V = I(); C0 = I(); crumbs = []; trail = []; trailAcc = 0;
+  rebuildTiles(null);
+}
+
+// ---------- canvas ----------
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const hud = document.getElementById('hud');
+let W = 0, H = 0, CX = 0, CY = 0, S = 0;
+
+function resize() {
+  const dpr = devicePixelRatio || 1;
+  W = innerWidth; H = innerHeight;
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  canvas.style.width = W + 'px'; canvas.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  CX = W / 2; CY = H / 2; S = 0.48 * Math.min(W, H);
+}
+addEventListener('resize', resize);
+resize();
+
+const PALETTE = [];
+for (let i = 0; i < 64; i++) PALETTE.push(`hsl(${(i * 137.508) % 360} 42% 17%)`);
+
+// geodesic between z1, z2: arc of the circle through both, orthogonal to the unit circle
+function geoSeg(x1, y1, x2, y2) {
+  const r1 = (x1 * x1 + y1 * y1 + 1) / 2, r2 = (x2 * x2 + y2 * y2 + 1) / 2;
+  const det = x1 * y2 - y1 * x2;
+  if (Math.abs(det) < 1e-7) { ctx.lineTo(CX + S * x2, CY - S * y2); return; } // near-diameter
+  const cx = (r1 * y2 - r2 * y1) / det, cy = (x1 * r2 - x2 * r1) / det;
+  const R = Math.sqrt(Math.max(0, cx * cx + cy * cy - 1));
+  const a1 = Math.atan2(y1 - cy, x1 - cx), a2 = Math.atan2(y2 - cy, x2 - cx);
+  const d = Math.atan2(Math.sin(a2 - a1), Math.cos(a2 - a1)); // wrapped sweep, |d| < pi
+  // screen space flips y: angles negate, sweep flips
+  ctx.arc(CX + S * cx, CY - S * cy, S * R, -a1, -a2, d > 0);
+}
+
+const DRAW_S = 0.004;  // skip tiles below ~1px
+const LINE_S = 0.03;   // below this, straight edges are indistinguishable from arcs
+
+const vx = new Float64Array(P), vy = new Float64Array(P);
+
+function drawTile(M, color, sV) {
+  for (let k = 0; k < P; k++) {
+    const v = applyM(M, VERT[k].x, VERT[k].y);
+    vx[k] = v.x; vy[k] = v.y;
+  }
+  ctx.beginPath();
+  ctx.moveTo(CX + S * vx[0], CY - S * vy[0]);
+  if (sV < LINE_S) {
+    for (let k = 1; k < P; k++) ctx.lineTo(CX + S * vx[k], CY - S * vy[k]);
+  } else {
+    for (let k = 0; k < P; k++) {
+      const j = (k + 1) % P;
+      geoSeg(vx[k], vy[k], vx[j], vy[j]);
+    }
+  }
+  ctx.closePath();
+  ctx.globalAlpha = Math.min(1, sV * 60);
+  ctx.fillStyle = PALETTE[color % 64];
+  ctx.fill();
+  ctx.globalAlpha = Math.min(1, sV * 60) * 0.55;
+  ctx.strokeStyle = '#96b4dc';
+  ctx.stroke();
+}
+
+function drawArrow(M, color, big) {
+  const b = origin(M);
+  if (!(1 - b.x * b.x - b.y * b.y > 0.002)) return; // inverted test also culls NaN (overflow horizon)
+  const tip = applyM(M, 0, 0.11), l = applyM(M, -0.035, 0.07), r = applyM(M, 0.035, 0.07);
+  ctx.globalAlpha = 1;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = big ? 2 : 1.5;
+  ctx.beginPath();
+  ctx.moveTo(CX + S * b.x, CY - S * b.y); ctx.lineTo(CX + S * tip.x, CY - S * tip.y);
+  ctx.lineTo(CX + S * l.x, CY - S * l.y);
+  ctx.moveTo(CX + S * tip.x, CY - S * tip.y); ctx.lineTo(CX + S * r.x, CY - S * r.y);
+  ctx.stroke();
+  ctx.lineWidth = 1;
+}
+
+// ---------- simulation step (shared by rAF loop and the H.step test hook) ----------
+function update(dt) {
+  let ux = (keys.d || keys.arrowright ? 1 : 0) - (keys.a || keys.arrowleft ? 1 : 0);
+  let uy = (keys.w || keys.arrowup ? 1 : 0) - (keys.s || keys.arrowdown ? 1 : 0);
+  const rot = (keys.e ? 1 : 0) - (keys.q ? 1 : 0);
+  if (ux || uy) {
+    const n = Math.hypot(ux, uy); ux /= n; uy /= n;
+    const step = MOVE * dt, t = Math.tanh(step / 2);
+    V = mul(translation(-ux * t, -uy * t), V);
+    trailAcc += step;
+    if (trailAcc > 0.35) {
+      trailAcc = 0;
+      const p = origin(inv(V));
+      trail.push({ x: p.x, y: p.y });
+      if (trail.length > 4000) trail.shift(); // ponytail: FIFO cap, no spatial index needed
+    }
+  }
+  if (rot) V = mul(rotation(rot * ROT * dt), V);
+  V = normalize(V);
+  rebase();
+}
+
+// ---------- main loop ----------
+let last = performance.now(), fps = 60, drawn = 0;
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  fps += (1 / Math.max(dt, 1e-4) - fps) * 0.05;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+
+function render() {
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#05070c';
+  ctx.fillRect(0, 0, W, H);
+  ctx.beginPath();
+  ctx.arc(CX, CY, S, 0, TAU);
+  ctx.fillStyle = '#090d16';
+  ctx.fill();
+
+  drawn = 0;
+  for (const t of tiles) {
+    const M = mul(V, t.g);
+    const z = origin(M);
+    const sV = 1 - z.x * z.x - z.y * z.y;
+    if (sV < DRAW_S) continue;
+    drawTile(M, t.color, sV);
+    drawn++;
+  }
+
+  // horizon
+  ctx.globalAlpha = 1;
+  ctx.beginPath();
+  ctx.arc(CX, CY, S, 0, TAU);
+  ctx.strokeStyle = '#2b3a55';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.lineWidth = 1;
+
+  // trail
+  ctx.fillStyle = '#fbbf24';
+  for (const p of trail) {
+    const q = applyM(V, p.x, p.y);
+    const s = 1 - q.x * q.x - q.y * q.y;
+    if (!(s > 0.001)) continue; // also culls NaN
+    ctx.globalAlpha = Math.min(0.5, s * 10);
+    ctx.beginPath();
+    ctx.arc(CX + S * q.x, CY - S * q.y, Math.min(3, Math.max(0.6, 5 * s)), 0, TAU);
+    ctx.fill();
+  }
+
+  // crumbs + start marker
+  drawArrow(mul(V, C0), '#22d3ee', true);
+  for (const c of crumbs) drawArrow(mul(V, c.M), '#fbbf24', false);
+
+  // camera reticle: always at center, heading up
+  ctx.globalAlpha = 0.9;
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.beginPath();
+  ctx.moveTo(CX - 6, CY + 5); ctx.lineTo(CX, CY - 6); ctx.lineTo(CX + 6, CY + 5);
+  ctx.stroke();
+
+  // ponytail: distance readout loses digits as e^d and overflows near d~1400 —
+  // display only, the camera itself never leaves well-conditioned territory
+  const d = distFromOrigin(mul(V, C0));
+  hud.textContent =
+    `d(start) ${d.toFixed(2)}\n` +
+    `tiles ${drawn}/${tiles.length}  crumbs ${crumbs.length}\n` +
+    `fps ${fps.toFixed(0)}`;
+}
+
+// ---------- self-check ----------
+function selfcheck() {
+  const fail = [];
+  const near = (a, b, tol) => Math.abs(a - b) < tol;
+  // E_k is an involution (pi-rotation): E^2 acts as identity
+  const q = applyM(mul(E[3], E[3]), 0.3, -0.2);
+  if (!(near(q.x, 0.3, 1e-9) && near(q.y, -0.2, 1e-9))) fail.push('E involution');
+  // neighbor center sits at distance d0
+  if (!near(distFromOrigin(E[0]), D0, 1e-9)) fail.push('neighbor distance');
+  // {7,3} face rings: 7, 21, 56 — validates generators + geometric dedup together
+  if (!(rings[1] === 7 && rings[2] === 21 && rings[3] === 56))
+    fail.push(`ring counts ${rings.slice(0, 4)}`);
+  console.log(fail.length ? `[selfcheck] FAIL: ${fail.join('; ')}`
+                          : `[selfcheck] OK  rings=${rings.slice(0, 5)} tiles=${tiles.length}`);
+  return fail.length === 0;
+}
+
+rebuildTiles(null);
+const selfcheckOK = selfcheck();
+
+// test hook for driving/inspection from the console.
+// step(): deterministic drive through the exact same update() as real input —
+// rAF pauses while automation holds the page, so timed key-holds can't be scripted
+window.H = {
+  keys, dist: () => distFromOrigin(mul(V, C0)),
+  stats: () => ({ tiles: tiles.length, drawn, crumbs: crumbs.length, fps, selfcheckOK }),
+  getV: () => ({ ...V }),
+  step: (ks, seconds) => {
+    for (const k of ks) keys[k] = true;
+    let rem = seconds;
+    while (rem > 1e-9) { const dt = Math.min(1 / 120, rem); update(dt); rem -= dt; }
+    for (const k of ks) keys[k] = false;
+  },
+  render, // rAF is paused while automation holds the page; call this to repaint
+};
+
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
